@@ -16,7 +16,7 @@
 
 ## Docker 部署
 
-需要 Docker Compose 和 Sub2API 已加入的 Docker 网络。默认启动 A、B 两个原生压缩服务。需要手动新建对话的上游可单独启用服务 C。镜像在构建时编译 Go 源码。
+需要 Docker Compose 和 Sub2API 已加入的 Docker 网络。默认启动 A、B 两个原生压缩服务。需要手动新建对话的上游可单独启用服务 C。允许自动续接的上游可启用服务 D。镜像在构建时编译 Go 源码。
 
 ### 1. 配置上游
 
@@ -60,7 +60,7 @@ docker compose ps
 
 **请核对上游与账号的对应关系。** 代理会向配置的上游转发请求凭据和对话内容。`/v1` 接口检查请求是否携带 `Authorization`、`api-key` 或 `x-api-key`，凭据有效性由上游验证。请将代理限制在可信网络内，勿将 API Key 写入部署模板或提交本地 `.env`。
 
-回滚时，先将账号的 Base URL 恢复为原值，再执行 `docker compose --profile handoff down`。
+回滚时，先将账号的 Base URL 恢复为原值，再执行 `docker compose --profile handoff --profile continuation down`。
 
 ## 上游要求新开会话时
 
@@ -74,6 +74,44 @@ docker compose --profile handoff ps
 服务 C 启用 `NEW_CHAT_ONLY=true`。遇到轮数上限时，它保留原会话标识和错误状态，停止重试。对于明确提示“当前会话已达 100 轮上限，请新开会话继续”的 JSON 400 错误，代理会附上简短原因和手动操作提示。SSE 错误原样返回。已携带凭据的 `GET /v1/sub2api/billing` 请求在本地返回 404。
 
 `GET /healthz` 中的 `new_chat_only` 表示当前模式。服务 C 的 `new_chat_reasons` 只按固定原因统计次数，例如 `server_reference` 表示依赖原会话记录，`incomplete_tools` 表示工具调用与结果没有配对。诊断不包含请求正文、工具名、会话标识或密钥。重启服务后计数归零。
+
+## 可选的自动会话续接
+
+服务 D 用于上游已允许的会话续接场景。在 `.env` 中填写 `PROVIDER_D_BASE_URL`，再显式启用 `continuation` 配置。默认部署只启动 A、B，自动续接保持关闭。
+
+```sh
+docker compose --profile continuation up -d --build compact-gateway-d
+docker compose --profile continuation ps
+```
+
+该服务设置 `SESSION_CONTINUATION=true`。直接运行程序时，这个开关默认为 `false`。它与 `NEW_CHAT_ONLY=true` 互斥，两个开关同时启用会在启动时报配置错误。模式只由当前服务的环境变量决定，客户端请求头无法启用。
+
+收到明确的会话轮数错误、且客户端尚未收到业务输出时，代理先检查稳定的会话标识和完整显式历史。可转换的已完成历史会按原顺序编码到 JSON 记录，再保留原会话标识重试。没有可转换历史，或后续已经转换的会话再次触限时，代理会生成新的上游会话标识，并复用客户端原会话对应的映射。每次客户端请求最多额外重试一次，再次失败时停止。
+
+转换保留原角色、工具名称、调用 ID、参数和结果，系统与开发者指令、工具声明、推理密文等保持原生对象。最新用户任务及其后的指令保持顺序。后续请求从客户端原历史重新构造，避免嵌套旧记录。已完成的工具调用作为历史数据提供，记录会提醒模型不要重复其副作用。
+
+显式历史中的原始项可以逐字还原，但历史分组和部分原生项位置会改变。模型行为、缓存命中率、延迟和费用可能变化。上游的上下文长度、额度和速率限制仍然适用。
+
+幂等请求、不透明轮次状态、后台任务、服务端引用以及不完整的工具历史不会触发自动重试。已有映射仍会用于同一会话的普通请求，以保留上游状态。已经交付业务输出后不会重放。额度、限速、鉴权及普通参数错误不会触发续接。
+
+映射按上游、模型、账号凭据、组织信息和客户端会话标识计算摘要隔离，仅在内存保存摘要键、当前上游标识和转换模式，不保存历史正文或原始凭据。最多保留 2048 项，闲置 24 小时后可清除，正在使用的记录不会被清除。重启会丢失映射。传输失败时保留已发布映射，因为上游可能已经接收请求。
+
+`GET /healthz` 提供以下计数，内容均不包含密钥、会话标识、请求正文或具体工具名称。
+
+| 字段 | 含义 |
+| --- | --- |
+| `session_rollover_enabled` | 自动续接是否启用 |
+| `history_reencodings` | 历史转换次数 |
+| `session_rotations` | 上游会话标识换段次数 |
+| `session_rollover_attempts` | 额外重试次数 |
+| `session_rollover_success` | 额外重试完成次数 |
+| `session_rollover_failure` | 额外重试失败次数 |
+| `session_rollover_blocked` | 无法自动续接的请求数 |
+| `session_rollover_block_reasons` | 按固定原因汇总的拦截次数 |
+
+后续正常请求不计入“额外重试完成”次数。所有计数随进程重启清零。服务 D 的可选账单接口与服务 C 一样返回本地 404。
+
+停止自动续接时，先恢复目标账号的原 Base URL，再执行 `docker compose --profile continuation stop compact-gateway-d`。也可在自有部署配置中关闭 `SESSION_CONTINUATION` 后重建对应服务。
 
 ## 可选的 Windows 草稿工具
 
@@ -97,11 +135,19 @@ py -3 -I -B tools/windows/draft_watch.pyw --stop
 
 ## 本地测试
 
-Go 测试使用模拟上游。草稿工具测试使用临时数据库和模拟的链接处理程序，无需真实凭据。
+Go 测试使用模拟上游。草稿工具测试使用临时数据库和模拟的链接处理程序，无需真实凭据。以下命令适用于支持通配符展开的 shell。
 
 ```sh
-go test main.go v2_result.go handoff.go main_test.go v2_result_test.go handoff_test.go
-go vet main.go v2_result.go handoff.go main_test.go v2_result_test.go handoff_test.go
+go test -count=1 *.go
+go vet *.go
+```
+
+PowerShell 运行 Go 测试时，可先收集文件列表。
+
+```powershell
+$goFiles = (Get-ChildItem -File -Filter '*.go').Name
+go test -count=1 @goFiles
+go vet @goFiles
 ```
 
 ```powershell

@@ -27,22 +27,29 @@ const (
 )
 
 type counters struct {
-	requests       atomic.Uint64
-	turnErrors     atomic.Uint64
-	compactCalls   atomic.Uint64
-	compactSuccess atomic.Uint64
-	compactFailure atomic.Uint64
-	retrySuccess   atomic.Uint64
-	retryFailure   atomic.Uint64
-	blocked        atomic.Uint64
-	blockReasons   [len(handoffBlockDetails)]atomic.Uint64
+	requests         atomic.Uint64
+	turnErrors       atomic.Uint64
+	compactCalls     atomic.Uint64
+	compactSuccess   atomic.Uint64
+	compactFailure   atomic.Uint64
+	retrySuccess     atomic.Uint64
+	retryFailure     atomic.Uint64
+	blocked          atomic.Uint64
+	sessionRotations atomic.Uint64
+	sessionAttempts  atomic.Uint64
+	sessionSuccess   atomic.Uint64
+	sessionFailure   atomic.Uint64
+	sessionBlocked   atomic.Uint64
+	historyReplays   atomic.Uint64
+	blockReasons     [len(handoffBlockDetails)]atomic.Uint64
 }
 
 type gateway struct {
-	newChatOnly bool
-	upstream    *url.URL
-	client      *http.Client
-	counters    counters
+	newChatOnly          bool
+	continuationSessions *continuationSessionStore
+	upstream             *url.URL
+	client               *http.Client
+	counters             counters
 }
 
 func main() {
@@ -64,9 +71,8 @@ func main() {
 	transport.MaxIdleConnsPerHost = 32
 	transport.IdleConnTimeout = 90 * time.Second
 	g := &gateway{upstream: upstream, client: &http.Client{Transport: transport, Timeout: 30 * time.Minute, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
-	g.newChatOnly, err = strconv.ParseBool(envOr("NEW_CHAT_ONLY", "false"))
-	if err != nil {
-		log.Fatal("NEW_CHAT_ONLY must be true or false")
+	if err := g.configureRecoveryModes(); err != nil {
+		log.Fatal(err)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", g.health)
@@ -74,6 +80,29 @@ func main() {
 	server := &http.Server{Addr: fmt.Sprintf("0.0.0.0:%d", port), Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20}
 	log.Printf("native compaction proxy listening port=%d", port)
 	log.Fatal(server.ListenAndServe())
+}
+
+// Recovery modes are scoped to this configured upstream instance.
+// Client headers cannot enable either mode.
+func (g *gateway) configureRecoveryModes() error {
+	manual, err := strconv.ParseBool(envOr("NEW_CHAT_ONLY", "false"))
+	if err != nil {
+		return errors.New("NEW_CHAT_ONLY must be true or false")
+	}
+	automatic, err := strconv.ParseBool(envOr("SESSION_CONTINUATION", "false"))
+	if err != nil {
+		return errors.New("SESSION_CONTINUATION must be true or false")
+	}
+	if manual && automatic {
+		return errors.New("NEW_CHAT_ONLY and SESSION_CONTINUATION cannot both be enabled")
+	}
+	g.newChatOnly = manual
+	if automatic {
+		g.continuationSessions = newContinuationSessionStore()
+	} else {
+		g.continuationSessions = nil
+	}
+	return nil
 }
 
 func envOr(key, fallback string) string {
@@ -95,6 +124,13 @@ func (g *gateway) health(w http.ResponseWriter, r *http.Request) {
 		"compact_calls": g.counters.compactCalls.Load(), "compact_success": g.counters.compactSuccess.Load(),
 		"compact_failure": g.counters.compactFailure.Load(), "retry_success": g.counters.retrySuccess.Load(),
 		"retry_failure": g.counters.retryFailure.Load(), "new_chat_only": g.newChatOnly,
+		"session_rollover_enabled":  g.continuationSessions != nil,
+		"session_rotations":         g.counters.sessionRotations.Load(),
+		"session_rollover_attempts": g.counters.sessionAttempts.Load(),
+		"session_rollover_success":  g.counters.sessionSuccess.Load(),
+		"session_rollover_failure":  g.counters.sessionFailure.Load(),
+		"session_rollover_blocked":  g.counters.sessionBlocked.Load(),
+		"history_reencodings":       g.counters.historyReplays.Load(),
 	}
 	if g.newChatOnly {
 		reasons := make(map[string]uint64)
@@ -104,6 +140,15 @@ func (g *gateway) health(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		status["new_chat_reasons"] = reasons
+	}
+	if g.continuationSessions != nil {
+		reasons := make(map[string]uint64)
+		for i, detail := range handoffBlockDetails {
+			if n := g.counters.blockReasons[i].Load(); n != 0 {
+				reasons[detail.code] = n
+			}
+		}
+		status["session_rollover_block_reasons"] = reasons
 	}
 	_ = json.NewEncoder(w).Encode(status)
 }
@@ -122,7 +167,7 @@ func (g *gateway) serve(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "missing_api_key", "A provider API key is required.")
 		return
 	}
-	if g.newChatOnly && r.Method == http.MethodGet && r.URL.Path == "/v1/sub2api/billing" {
+	if (g.newChatOnly || g.continuationSessions != nil) && r.Method == http.MethodGet && r.URL.Path == "/v1/sub2api/billing" {
 		writeJSONError(w, http.StatusNotFound, "unsupported_endpoint", "Billing lookup is unavailable.")
 		return
 	}
@@ -137,6 +182,10 @@ func (g *gateway) serveResponses(w http.ResponseWriter, r *http.Request) {
 	original, err := readLimited(r.Body, maxRequestBytes)
 	if err != nil {
 		writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body exceeds the local limit.")
+		return
+	}
+	if g.continuationSessions != nil {
+		g.serveContinuationResponses(w, r, original)
 		return
 	}
 	first, err := g.roundTripResponses(r.Context(), r, original, w)
@@ -573,7 +622,7 @@ func (g *gateway) matchesTurnLimit(candidate *responseError) bool {
 	if isTurnLimitError(candidate.Code, candidate.Message) {
 		return true
 	}
-	if !g.newChatOnly || (candidate.Code != "" && candidate.Code != "invalid_request_error") {
+	if !(g.newChatOnly || g.continuationSessions != nil) || (candidate.Code != "" && candidate.Code != "invalid_request_error") {
 		return false
 	}
 	return handoffNewChatDirective(candidate.Message)

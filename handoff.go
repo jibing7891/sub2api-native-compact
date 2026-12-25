@@ -52,6 +52,7 @@ type handoffBlockReason uint8
 const (
 	noBlock handoffBlockReason = iota
 
+	noSession
 	invalidPlan
 	idempotentRequest
 	turnState
@@ -70,11 +71,16 @@ const (
 	mcpCall
 	otherToolCall
 	unsupportedItem
+	storeFull
+	alreadyStarted
+	canceledRequest
+	localError
 )
 
 var handoffBlockDetails = [...]struct{ code, description string }{
 
 	noBlock:               {"new_chat_required", "上游要求新建对话"},
+	noSession:             {"missing_session", "缺少稳定的会话标识"},
 	invalidPlan:           {"invalid_metadata", "请求或会话信息不完整"},
 	idempotentRequest:     {"idempotency", "该请求有防重复执行标记"},
 	turnState:             {"turn_state", "本轮依赖原会话的状态"},
@@ -93,6 +99,10 @@ var handoffBlockDetails = [...]struct{ code, description string }{
 	mcpCall:               {"mcp_call", "历史含 MCP 工具记录"},
 	otherToolCall:         {"tool_call", "历史含通用工具调用"},
 	unsupportedItem:       {"unsupported_item", "历史含无法识别的扩展记录"},
+	storeFull:             {"store_full", "代理已达到会话容量上限"},
+	alreadyStarted:        {"output_started", "本轮已有输出"},
+	canceledRequest:       {"request_canceled", "请求已取消"},
+	localError:            {"local_error", "代理处理会话信息失败"},
 }
 
 func handoffReason(r *http.Request, body []byte) handoffBlockReason {

@@ -43,6 +43,14 @@ services:
       GATEWAY_PORT: "8080"
       NEW_CHAT_ONLY: "true"
 
+  compact-gateway-d:
+    <<: *gateway
+    profiles: ["continuation"]
+    environment:
+      UPSTREAM_BASE_URL: ${PROVIDER_D_BASE_URL:-}
+      GATEWAY_PORT: "8080"
+      SESSION_CONTINUATION: "true"
+
 networks:
   sub2api:
     external: true
