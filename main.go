@@ -35,12 +35,14 @@ type counters struct {
 	retrySuccess   atomic.Uint64
 	retryFailure   atomic.Uint64
 	blocked        atomic.Uint64
+	blockReasons   [len(handoffBlockDetails)]atomic.Uint64
 }
 
 type gateway struct {
-	upstream *url.URL
-	client   *http.Client
-	counters counters
+	newChatOnly bool
+	upstream    *url.URL
+	client      *http.Client
+	counters    counters
 }
 
 func main() {
@@ -62,6 +64,10 @@ func main() {
 	transport.MaxIdleConnsPerHost = 32
 	transport.IdleConnTimeout = 90 * time.Second
 	g := &gateway{upstream: upstream, client: &http.Client{Transport: transport, Timeout: 30 * time.Minute, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
+	g.newChatOnly, err = strconv.ParseBool(envOr("NEW_CHAT_ONLY", "false"))
+	if err != nil {
+		log.Fatal("NEW_CHAT_ONLY must be true or false")
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", g.health)
 	mux.HandleFunc("/", g.serve)
@@ -83,7 +89,23 @@ func (g *gateway) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "requests": g.counters.requests.Load(), "turn_limit_errors": g.counters.turnErrors.Load(), "compact_calls": g.counters.compactCalls.Load(), "compact_success": g.counters.compactSuccess.Load(), "compact_failure": g.counters.compactFailure.Load(), "retry_success": g.counters.retrySuccess.Load(), "retry_failure": g.counters.retryFailure.Load(), "blocked": g.counters.blocked.Load()})
+	status := map[string]any{
+		"status": "ok", "requests": g.counters.requests.Load(),
+		"turn_limit_errors": g.counters.turnErrors.Load(), "blocked": g.counters.blocked.Load(),
+		"compact_calls": g.counters.compactCalls.Load(), "compact_success": g.counters.compactSuccess.Load(),
+		"compact_failure": g.counters.compactFailure.Load(), "retry_success": g.counters.retrySuccess.Load(),
+		"retry_failure": g.counters.retryFailure.Load(), "new_chat_only": g.newChatOnly,
+	}
+	if g.newChatOnly {
+		reasons := make(map[string]uint64)
+		for i, detail := range handoffBlockDetails {
+			if n := g.counters.blockReasons[i].Load(); n != 0 {
+				reasons[detail.code] = n
+			}
+		}
+		status["new_chat_reasons"] = reasons
+	}
+	_ = json.NewEncoder(w).Encode(status)
 }
 
 func (g *gateway) serve(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +120,10 @@ func (g *gateway) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if !hasForwardingCredential(r.Header) {
 		writeJSONError(w, http.StatusUnauthorized, "missing_api_key", "A provider API key is required.")
+		return
+	}
+	if g.newChatOnly && r.Method == http.MethodGet && r.URL.Path == "/v1/sub2api/billing" {
+		writeJSONError(w, http.StatusNotFound, "unsupported_endpoint", "Billing lookup is unavailable.")
 		return
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/v1/responses" {
@@ -124,12 +150,16 @@ func (g *gateway) serveResponses(w http.ResponseWriter, r *http.Request) {
 	if first.committed {
 		return
 	}
-	limitError, beforeOutput := findTurnLimit(first.body, first.headers.Get("Content-Type"), first.status)
+	limitError, beforeOutput := g.findTurnLimit(first.body, first.headers.Get("Content-Type"), first.status)
 	if !limitError {
 		writeUpstream(w, first.status, first.headers, first.body)
 		return
 	}
 	g.counters.turnErrors.Add(1)
+	if g.newChatOnly {
+		g.writeHandoffBlocked(w, first, handoffReason(r, original))
+		return
+	}
 	compactRequest, pending, ok := makeCompactionRequest(original)
 	if !ok || !beforeOutput {
 		g.counters.blocked.Add(1)
@@ -164,7 +194,7 @@ func (g *gateway) serveResponses(w http.ResponseWriter, r *http.Request) {
 		g.countRetryResult(retry)
 		return
 	}
-	if retryLimit, _ := findTurnLimit(retry.body, retry.headers.Get("Content-Type"), retry.status); retryLimit {
+	if retryLimit, _ := g.findTurnLimit(retry.body, retry.headers.Get("Content-Type"), retry.status); retryLimit {
 		g.counters.retryFailure.Add(1)
 		writeUpstream(w, first.status, first.headers, first.body)
 		return
@@ -380,9 +410,11 @@ func validResponseCompletedFrame(frame []byte) bool {
 		return false
 	}
 	var event struct {
-		Type     string `json:"type"`
+		Type     string          `json:"type"`
+		Error    json.RawMessage `json:"error"`
 		Response struct {
-			Status string `json:"status"`
+			Status string          `json:"status"`
+			Error  json.RawMessage `json:"error"`
 		} `json:"response"`
 	}
 	var payload bytes.Buffer
@@ -394,7 +426,11 @@ func validResponseCompletedFrame(frame []byte) bool {
 	if json.Unmarshal(payload.Bytes(), &event) != nil {
 		return false
 	}
-	return event.Type == "response.completed" && event.Response.Status == "completed"
+	return (event.Type == "" || event.Type == "response.completed") && event.Response.Status == "completed" && !hasResponseError(event.Error) && !hasResponseError(event.Response.Error)
+}
+
+func hasResponseError(raw json.RawMessage) bool {
+	return len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
 func responsesSSEEventType(frame []byte) string {
@@ -411,6 +447,11 @@ func responsesSSEEventType(frame []byte) string {
 		Type string `json:"type"`
 	}
 	if json.Unmarshal(payload.Bytes(), &event) == nil && event.Type != "" {
+		// Direct SSE error bodies use type for the error class. It is not an
+		// output event and must not commit the stream before recovery.
+		if eventName == "error" && event.Type != "error" && !strings.HasPrefix(event.Type, "response.") {
+			return eventName
+		}
 		return event.Type
 	}
 	return eventName
@@ -525,7 +566,27 @@ type responseEnvelope struct {
 	} `json:"response"`
 }
 
-func findTurnLimit(body []byte, contentType string, status int) (isLimit, beforeOutput bool) {
+func (g *gateway) matchesTurnLimit(candidate *responseError) bool {
+	if candidate == nil {
+		return false
+	}
+	if isTurnLimitError(candidate.Code, candidate.Message) {
+		return true
+	}
+	if !g.newChatOnly || (candidate.Code != "" && candidate.Code != "invalid_request_error") {
+		return false
+	}
+	return handoffNewChatDirective(candidate.Message)
+}
+
+func handoffNewChatDirective(text string) bool {
+	// Match the complete directive in the structured error field only.
+	message := strings.Join(strings.Fields(text), "")
+	const directive = "当前会话已达100轮上限，请新开会话继续"
+	return message == directive || message == directive+"（前面已完成对话不受影响）"
+}
+
+func (g *gateway) findTurnLimit(body []byte, contentType string, status int) (isLimit, beforeOutput bool) {
 	if status != 200 && status != 400 && status != 409 {
 		return false, false
 	}
@@ -550,7 +611,7 @@ func findTurnLimit(body []byte, contentType string, status int) (isLimit, before
 			if json.Unmarshal(payload, &event) != nil {
 				continue
 			}
-			typ := strings.ToLower(strings.TrimSpace(event.Type))
+			typ := strings.ToLower(strings.TrimSpace(responsesSSEEventType(frame)))
 			if typ == "response.output_text.delta" || typ == "response.refusal.delta" || typ == "response.function_call_arguments.delta" || typ == "response.custom_tool_call_input.delta" || typ == "response.output_item.done" || typ == "response.output_item.added" {
 				beforeOutput = false
 			}
@@ -558,7 +619,13 @@ func findTurnLimit(body []byte, contentType string, status int) (isLimit, before
 			if candidate == nil && event.Response != nil {
 				candidate = event.Response.Error
 			}
-			if candidate != nil && (typ == "error" || typ == "response.failed") && isTurnLimitError(candidate.Code, candidate.Message) {
+			if candidate == nil && (typ == "error" || typ == "response.failed") {
+				var direct responseError
+				if json.Unmarshal(payload, &direct) == nil {
+					candidate = &direct
+				}
+			}
+			if (typ == "error" || typ == "response.failed") && g.matchesTurnLimit(candidate) {
 				return true, beforeOutput
 			}
 		}
@@ -572,10 +639,7 @@ func findTurnLimit(body []byte, contentType string, status int) (isLimit, before
 	if candidate == nil && event.Response != nil {
 		candidate = event.Response.Error
 	}
-	if candidate == nil {
-		return false, false
-	}
-	return isTurnLimitError(candidate.Code, candidate.Message), true
+	return g.matchesTurnLimit(candidate), true
 }
 
 func isTurnLimitError(code, message string) bool {

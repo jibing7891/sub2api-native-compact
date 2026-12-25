@@ -24,3 +24,12 @@ secrets/
 .vscode/
 .idea/
 .DS_Store
+
+# Local release archives, desktop shortcuts and run records
+/release/
+/verify_*_live.py
+*.lnk
+*.url
+*.jsonl
+__pycache__/
+*.py[cod]

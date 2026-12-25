@@ -289,6 +289,21 @@ func TestRetrySSERequiresAValidCompletedEvent(t *testing.T) {
 		wantFailure uint64
 	}{
 		{
+			name:        "named completion without payload type",
+			retryStream: "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n",
+			wantSuccess: 1,
+		},
+		{
+			name:        "completion carrying an event error",
+			retryStream: "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"},\"error\":{\"code\":\"failed\"}}\n\n",
+			wantFailure: 1,
+		},
+		{
+			name:        "completion carrying a response error",
+			retryStream: "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":{\"code\":\"failed\"}}}\n\n",
+			wantFailure: 1,
+		},
+		{
 			name:        "incomplete stream",
 			retryStream: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
 			wantFailure: 1,

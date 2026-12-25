@@ -35,6 +35,14 @@ services:
       UPSTREAM_BASE_URL: ${PROVIDER_B_BASE_URL:?Set PROVIDER_B_BASE_URL in .env}
       GATEWAY_PORT: "8080"
 
+  compact-gateway-c:
+    <<: *gateway
+    profiles: ["handoff"]
+    environment:
+      UPSTREAM_BASE_URL: ${PROVIDER_C_BASE_URL:-}
+      GATEWAY_PORT: "8080"
+      NEW_CHAT_ONLY: "true"
+
 networks:
   sub2api:
     external: true
