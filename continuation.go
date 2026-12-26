@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// Only IDs and digests are kept. Request bodies, keys and responses never enter
+// Only IDs, digests, flags and byte counts are kept. Request bodies, keys and responses never enter
 // this store. Active requests pin entries so eviction cannot race with rotation.
 type continuationSessionStore struct {
 	mu       sync.Mutex
@@ -25,6 +25,7 @@ type continuationSessionStore struct {
 	now      func() time.Time
 }
 type continuationSession struct {
+	windowAt   int // Rejected input byte length, remembered only after successful reduction.
 	mu         sync.Mutex
 	current    string
 	transcript bool
@@ -59,7 +60,7 @@ func (s *continuationSessionStore) acquire(key [32]byte) (*continuationSession, 
 		e.refs--
 		e.used = s.now()
 		e.mu.Lock()
-		unrotated := e.current == "" && !e.transcript
+		unrotated := e.current == "" && !e.transcript && e.windowAt == 0
 		e.mu.Unlock()
 		if e.refs == 0 && unrotated {
 			delete(s.entries, key)
@@ -67,6 +68,18 @@ func (s *continuationSessionStore) acquire(key [32]byte) (*continuationSession, 
 		s.mu.Unlock()
 	}
 }
+func (e *continuationSession) needsWindow(size int) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.windowAt > 0 && size >= e.windowAt
+}
+
+func (e *continuationSession) rememberWindow(size int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.windowAt = size
+}
+
 func (e *continuationSession) snapshot() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -337,8 +350,10 @@ func (g *gateway) writeContinuationBlocked(w http.ResponseWriter, first upstream
 	g.writeHandoffBlocked(w, first, reason)
 }
 
-func (g *gateway) serveContinuationResponses(w http.ResponseWriter, r *http.Request, original []byte) {
+func (g *gateway) serveContinuationResponses(w http.ResponseWriter, r *http.Request, original []byte, budget *continuationRetryBudget) {
 	plan, planErr := continuationIdentityPlan(r, original, g.upstream.String())
+	clientBody, clientPlan := original, plan
+	windowEligible := false
 	block := invalidPlan
 	if errors.Is(planErr, errNoSession) {
 		block = noSession
@@ -355,6 +370,17 @@ func (g *gateway) serveContinuationResponses(w http.ResponseWriter, r *http.Requ
 			block = storeFull
 		} else {
 			observed = entry.snapshot()
+			windowEligible = block == noBlock && g.continuationWindowEligible(r, original, plan)
+			if windowEligible {
+				force := entry.needsWindow(len(plan.root["input"].raw(original)))
+				if next, changed := continuationReduceWindow(original, plan, force); changed {
+					// Recompute offsets before applying any metadata replacements.
+					if np, err := continuationIdentityPlan(r, next, g.upstream.String()); err == nil && np.key == plan.key {
+						original, plan = next, np
+						g.counters.windowReductions.Add(1)
+					}
+				}
+			}
 			var err error
 			outbound, body, err = plan.rewrite(r, original, observed)
 			if err != nil {
@@ -365,16 +391,73 @@ func (g *gateway) serveContinuationResponses(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	defer release()
-	if entry != nil && entry.hasTranscript() && block == noBlock {
-		next, changed, err := continuationTranscript(body, true)
+	budget.noReplay = block != noBlock && block != noSession
+	unconvertedBody := body
+	checkpointEncoded := false
+	if entry != nil && block == noBlock {
+		var next []byte
+		var changed bool
+		var err error
+		if entry.hasTranscript() {
+			next, changed, err = continuationTranscript(body, true)
+		} else if g.checkpoints {
+			next, changed, err = continuationCheckpoint(body)
+			checkpointEncoded = changed
+		}
 		if err != nil {
 			block = localError
+			budget.noReplay = true
 		} else if changed {
 			body = next
 			g.counters.historyReplays.Add(1)
+			if checkpointEncoded {
+				g.counters.checkpointReplays.Add(1)
+			}
 		}
 	}
-	first, err := g.roundTripResponses(r.Context(), outbound, body, w)
+	finalID := observed
+	// Both calls share a single opportunity to shorten an oversized context.
+	windowRetried := false
+	send := func(request *http.Request, payload []byte) (upstreamResponse, error) {
+		result, err := g.responsesWithBusyRetry(request, payload, w, budget)
+		if err != nil || !windowEligible || block != noBlock || !continuationContextRejection(result) {
+			return result, err
+		}
+		g.counters.windowRejections.Add(1)
+		if windowRetried || budget.attempts >= continuationMaxAttempts || r.Context().Err() != nil || !time.Now().Before(budget.end) {
+			return result, nil
+		}
+		next, changed := continuationReduceWindow(clientBody, clientPlan, true)
+		if !changed {
+			return result, nil
+		}
+		np, parseErr := continuationIdentityPlan(r, next, g.upstream.String())
+		if parseErr != nil || np.key != clientPlan.key {
+			return result, nil
+		}
+		id := finalID
+		nr, shorter, rewriteErr := np.rewrite(r, next, id)
+		if rewriteErr != nil || len(shorter) >= len(payload) || r.Context().Err() != nil || !time.Now().Before(budget.end) {
+			return result, nil
+		}
+		windowRetried = true
+		plan, original, outbound, body = np, next, nr, shorter
+		unconvertedBody, checkpointEncoded = shorter, false
+		g.counters.windowReductions.Add(1)
+		g.counters.windowAttempts.Add(1)
+		retry, retryErr := g.responsesWithBusyRetry(nr, shorter, w, budget)
+		if retryErr == nil && continuationResponseComplete(retry) {
+			g.counters.windowSuccess.Add(1)
+			entry.rememberWindow(len(clientPlan.root["input"].raw(clientBody)))
+		} else {
+			g.counters.windowFailure.Add(1)
+			if retryErr == nil && continuationContextRejection(retry) {
+				g.counters.windowRejections.Add(1)
+			}
+		}
+		return retry, retryErr
+	}
+	first, err := send(outbound, body)
 	if err != nil {
 		if !first.committed {
 			writeJSONError(w, http.StatusBadGateway, "upstream_transport_error", "Could not read the provider response.")
@@ -385,14 +468,14 @@ func (g *gateway) serveContinuationResponses(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	limit, beforeOutput := g.findTurnLimit(first.body, first.headers.Get("Content-Type"), first.status)
-	if !limit {
+	if !limit || first.ambiguousAcceptance || budget.attempts >= continuationMaxAttempts {
 		writeUpstream(w, first.status, first.headers, first.body)
 		return
 	}
 	g.counters.turnErrors.Add(1)
 	if !beforeOutput {
 		block = alreadyStarted
-	} else if r.Context().Err() != nil {
+	} else if r.Context().Err() != nil || !time.Now().Before(budget.end) {
 		block = canceledRequest
 	}
 	if block != noBlock {
@@ -400,6 +483,9 @@ func (g *gateway) serveContinuationResponses(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	retryBody, encoded, err := continuationTranscript(body, true)
+	if err == nil && !encoded && checkpointEncoded {
+		retryBody, encoded, err = continuationTranscript(unconvertedBody, true)
+	}
 	if err != nil {
 		g.writeContinuationBlocked(w, first, localError)
 		return
@@ -419,6 +505,7 @@ func (g *gateway) serveContinuationResponses(w http.ResponseWriter, r *http.Requ
 		if changed {
 			g.counters.sessionRotations.Add(1)
 		}
+		finalID = id
 		outbound, body, err = plan.rewrite(r, original, id)
 		if err != nil {
 			g.writeContinuationBlocked(w, first, localError)
@@ -439,7 +526,7 @@ func (g *gateway) serveContinuationResponses(w http.ResponseWriter, r *http.Requ
 	g.counters.sessionAttempts.Add(1)
 	// Publish mapping before sending. A lost response cannot prove that the
 	// upstream did not accept this request, so failures never roll it back.
-	retry, err := g.roundTripResponses(r.Context(), outbound, body, w)
+	retry, err := send(outbound, body)
 	complete := continuationResponseComplete(retry)
 	if complete {
 		g.counters.sessionSuccess.Add(1)

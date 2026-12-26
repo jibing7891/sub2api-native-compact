@@ -27,6 +27,19 @@ const (
 )
 
 type counters struct {
+	busyAttempts          atomic.Uint64
+	busySuccess           atomic.Uint64
+	busyFailure           atomic.Uint64
+	unsupportedCompaction atomic.Uint64
+	textOnlyRejections    atomic.Uint64
+	localSummaries        atomic.Uint64
+	windowReductions      atomic.Uint64
+	windowRejections      atomic.Uint64
+	windowAttempts        atomic.Uint64
+	windowSuccess         atomic.Uint64
+	windowFailure         atomic.Uint64
+	checkpointReplays     atomic.Uint64
+
 	requests         atomic.Uint64
 	turnErrors       atomic.Uint64
 	compactCalls     atomic.Uint64
@@ -45,11 +58,16 @@ type counters struct {
 }
 
 type gateway struct {
-	newChatOnly          bool
-	continuationSessions *continuationSessionStore
-	upstream             *url.URL
-	client               *http.Client
-	counters             counters
+	busyRetry               bool
+	busyRetries             continuationRetryGate
+	continuationConcurrency *continuationConcurrencyGate
+	contextModel            string
+	checkpoints             bool
+	newChatOnly             bool
+	continuationSessions    *continuationSessionStore
+	upstream                *url.URL
+	client                  *http.Client
+	counters                counters
 }
 
 func main() {
@@ -96,6 +114,27 @@ func (g *gateway) configureRecoveryModes() error {
 	if manual && automatic {
 		return errors.New("NEW_CHAT_ONLY and SESSION_CONTINUATION cannot both be enabled")
 	}
+	busy, err := strconv.ParseBool(envOr("BUSY_RETRY", "false"))
+	if err != nil {
+		return errors.New("BUSY_RETRY must be true or false")
+	}
+	checkpoints, err := strconv.ParseBool(envOr("HISTORY_CHECKPOINTS", "false"))
+	if err != nil {
+		return errors.New("HISTORY_CHECKPOINTS must be true or false")
+	}
+	limit, err := strconv.Atoi(envOr("MAX_CONCURRENT_RESPONSES", "0"))
+	if err != nil || limit < 0 || limit > 1024 {
+		return errors.New("MAX_CONCURRENT_RESPONSES must be between 0 and 1024")
+	}
+	model := strings.TrimSpace(os.Getenv("CONTEXT_MODEL"))
+	if !automatic && (busy || checkpoints || limit != 0 || model != "") {
+		return errors.New("busy retry, checkpoints, context model and concurrency options require SESSION_CONTINUATION")
+	}
+	g.continuationConcurrency = nil
+	if limit > 0 {
+		g.continuationConcurrency = newContinuationConcurrencyGate(limit)
+	}
+	g.checkpoints, g.busyRetry, g.contextModel = checkpoints, busy, model
 	g.newChatOnly = manual
 	if automatic {
 		g.continuationSessions = newContinuationSessionStore()
@@ -149,6 +188,27 @@ func (g *gateway) health(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		status["session_rollover_block_reasons"] = reasons
+		status["busy_retry_enabled"] = g.busyRetry
+		status["history_checkpoints_enabled"] = g.checkpoints
+		status["context_assist_enabled"] = g.contextModel != ""
+		if gate := g.continuationConcurrency; gate != nil {
+			active, waiting := gate.snapshot()
+			status["upstream_concurrency_limit"] = cap(gate.slots)
+			status["upstream_active"] = active
+			status["upstream_waiting"] = waiting
+		}
+		status["unsupported_compaction_errors"] = g.counters.unsupportedCompaction.Load()
+		status["text_only_errors"] = g.counters.textOnlyRejections.Load()
+		status["local_extractive_summaries"] = g.counters.localSummaries.Load()
+		status["context_window_reductions"] = g.counters.windowReductions.Load()
+		status["context_window_rejections"] = g.counters.windowRejections.Load()
+		status["context_window_retry_attempts"] = g.counters.windowAttempts.Load()
+		status["context_window_retry_success"] = g.counters.windowSuccess.Load()
+		status["context_window_retry_failure"] = g.counters.windowFailure.Load()
+		status["busy_retry_attempts"] = g.counters.busyAttempts.Load()
+		status["busy_retry_success"] = g.counters.busySuccess.Load()
+		status["busy_retry_failure"] = g.counters.busyFailure.Load()
+		status["checkpoint_reencodings"] = g.counters.checkpointReplays.Load()
 	}
 	_ = json.NewEncoder(w).Encode(status)
 }
@@ -179,13 +239,25 @@ func (g *gateway) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *gateway) serveResponses(w http.ResponseWriter, r *http.Request) {
+	if gate := g.continuationConcurrency; gate != nil {
+		release, ok := gate.acquire(r.Context())
+		if !ok {
+			return
+		}
+		defer release()
+	}
 	original, err := readLimited(r.Body, maxRequestBytes)
 	if err != nil {
 		writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body exceeds the local limit.")
 		return
 	}
 	if g.continuationSessions != nil {
-		g.serveContinuationResponses(w, r, original)
+		if g.contextModel != "" && g.serveLocalSummary(w, r, original) {
+			return
+		}
+		var budget continuationRetryBudget
+		defer budget.finish(g)
+		g.serveContinuationResponses(w, r, original, &budget)
 		return
 	}
 	first, err := g.roundTripResponses(r.Context(), r, original, w)
@@ -336,12 +408,13 @@ func (g *gateway) compact(ctx context.Context, r *http.Request, body []byte) (js
 }
 
 type upstreamResponse struct {
-	body      []byte
-	status    int
-	headers   http.Header
-	committed bool
-	completed bool
-	streamed  bool
+	body                []byte
+	status              int
+	headers             http.Header
+	committed           bool
+	completed           bool
+	streamed            bool
+	ambiguousAcceptance bool
 }
 
 func (g *gateway) roundTripResponses(ctx context.Context, incoming *http.Request, body []byte, downstream http.ResponseWriter) (upstreamResponse, error) {
@@ -423,7 +496,16 @@ func (g *gateway) readResponsesSSE(response *http.Response, downstream http.Resp
 				} else if eventType == "response.failed" || eventType == "error" {
 					terminalFailure = true
 				}
-				return result(append([]byte(nil), all...), nil)
+				out, readErr := result(append([]byte(nil), all...), nil)
+				// A second buffered event makes replay ambiguous. Never wait for
+				// EOF on an open stream just to check for trailing frames.
+				if n := reader.Buffered(); terminalFailure && n > 0 && g.continuationSessions != nil {
+					tail, _ := reader.Peek(n)
+					if len(bytes.TrimSpace(tail)) > 0 {
+						out.ambiguousAcceptance = true
+					}
+				}
+				return out, readErr
 			} else if isResponsesBusinessEvent(eventType) {
 				writeUpstreamHeaders(downstream, response.StatusCode, response.Header)
 				if _, writeErr := downstream.Write(all); writeErr != nil {
@@ -483,6 +565,22 @@ func hasResponseError(raw json.RawMessage) bool {
 }
 
 func responsesSSEEventType(frame []byte) string {
+	eventName, payload := responsesSSEParts(frame)
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(payload, &event) == nil && event.Type != "" {
+		// Direct SSE error bodies use type for the error class. It is not an
+		// output event and must not commit the stream before recovery.
+		if eventName == "error" && event.Type != "error" && !strings.HasPrefix(event.Type, "response.") {
+			return eventName
+		}
+		return event.Type
+	}
+	return eventName
+}
+
+func responsesSSEParts(frame []byte) (string, []byte) {
 	var eventName string
 	var payload bytes.Buffer
 	for _, line := range bytes.Split(bytes.ReplaceAll(frame, []byte("\r\n"), []byte("\n")), []byte("\n")) {
@@ -492,18 +590,7 @@ func responsesSSEEventType(frame []byte) string {
 			payload.Write(bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:"))))
 		}
 	}
-	var event struct {
-		Type string `json:"type"`
-	}
-	if json.Unmarshal(payload.Bytes(), &event) == nil && event.Type != "" {
-		// Direct SSE error bodies use type for the error class. It is not an
-		// output event and must not commit the stream before recovery.
-		if eventName == "error" && event.Type != "error" && !strings.HasPrefix(event.Type, "response.") {
-			return eventName
-		}
-		return event.Type
-	}
-	return eventName
+	return eventName, payload.Bytes()
 }
 
 func isResponsesBusinessEvent(eventType string) bool {
@@ -602,6 +689,7 @@ func writeJSONError(w http.ResponseWriter, status int, code, message string) {
 }
 
 type responseError struct {
+	Type    string `json:"type"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
 }
@@ -617,6 +705,9 @@ type responseEnvelope struct {
 
 func (g *gateway) matchesTurnLimit(candidate *responseError) bool {
 	if candidate == nil {
+		return false
+	}
+	if g.continuationSessions != nil && continuationCapabilityError(candidate.Code+" "+candidate.Type+" "+candidate.Message) != "" {
 		return false
 	}
 	if isTurnLimitError(candidate.Code, candidate.Message) {

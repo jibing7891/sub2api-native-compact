@@ -34,6 +34,7 @@ docker network ls
 | `PROVIDER_A_BASE_URL` | 服务 A 的 HTTPS 上游地址 |
 | `PROVIDER_B_BASE_URL` | 服务 B 的 HTTPS 上游地址 |
 | `PROVIDER_C_BASE_URL` | 可选的服务 C 上游地址，仅在启用 `handoff` 时填写 |
+| `PROVIDER_D_BASE_URL` | 可选的服务 D 上游地址，仅在启用 `continuation` 时填写 |
 | `SUB2API_NETWORK` | Sub2API 所在的现有 Docker 网络名 |
 
 上游地址可以包含路径前缀，代理会在其后拼接完整请求路径，例如 `/v1/responses`。请避免重复填写 `/v1`，并确保地址不含用户名、密码、查询参数或片段。请只使用你信任的上游。
@@ -57,6 +58,7 @@ docker compose ps
 | A | `http://compact-gateway-a:8080` |
 | B | `http://compact-gateway-b:8080` |
 | C（可选） | `http://compact-gateway-c:8080` |
+| D（可选） | `http://compact-gateway-d:8080` |
 
 **请核对上游与账号的对应关系。** 代理会向配置的上游转发请求凭据和对话内容。`/v1` 接口检查请求是否携带 `Authorization`、`api-key` 或 `x-api-key`，凭据有效性由上游验证。请将代理限制在可信网络内，勿将 API Key 写入部署模板或提交本地 `.env`。
 

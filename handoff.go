@@ -266,6 +266,15 @@ func handoffAgentMessage(raw map[string]json.RawMessage) bool {
 
 // Verify complete tool pairs and explicit content, without editing any item.
 // Unknown hosted-tool references are left for the client to reconstruct.
+func continuationGoalNotice(item map[string]json.RawMessage) bool {
+	if len(item) != 5 || continuationTranscriptString(item["type"]) != "function_call_output" ||
+		continuationTranscriptString(item["namespace"]) != "agent" || continuationTranscriptString(item["name"]) != "goal_objective" {
+		return false
+	}
+	id, ok := continuationString(item["id"])
+	return ok && strings.HasPrefix(id, "fco_") && len(id) > 4 && strings.TrimSpace(continuationTranscriptString(item["output"])) != ""
+}
+
 func handoffInputBlock(raw []byte) handoffBlockReason {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
@@ -303,6 +312,12 @@ func handoffInputBlock(raw []byte) handoffBlockReason {
 			}
 			calls[call] = typ
 		case "function_call_output", "custom_tool_call_output":
+			if call == "" && continuationGoalNotice(item) {
+				if _, err := handoffMembers(rawItem); err != nil {
+					return incompleteTools
+				}
+				continue
+			}
 			if call == "" || calls[call] != strings.TrimSuffix(typ, "_output") || results[call] {
 				return incompleteTools
 			}
